@@ -1,0 +1,24 @@
+# 转码临时文件（程序运行时会建这个目录）
+video_cache/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# 打包产物
+build/
+dist/
+*.spec
+
+# 视频素材不进仓库
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.flv
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini
