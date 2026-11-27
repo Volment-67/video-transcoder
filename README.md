@@ -18,17 +18,34 @@
 - 输出统一转成 yuv420p，10bit/444 的源在手机和大部分播放器上不会再黑屏
 - 加了 `+faststart`，moov 挪到文件头，边下边播不卡
 - 像素已经按旋转转正了，顺手把 `rotate` 标签清掉，免得播放器转两次
-- 双击 `.py` 启动不再跟着弹一个黑窗口（只有这个控制台里只挂着自己时才隐藏；从命令行启动不会去动你的终端）
+- 双击 `.py` 不再有黑窗口：检测到这个控制台里只有自己时，用 `pythonw.exe` 把程序重新拉起来再退出，黑窗口连闪都不闪（从命令行启动不动你的终端）
 - 调 ffmpeg 时不弹控制台（`CREATE_NO_WINDOW`）
+- 检测不到 ffmpeg 时自动下载 3.4.2 并校验，装好即用
 - 日志区压到两行，不占地方，失败详情用滚轮翻
 - 按钮上的 emoji 全删了，Win7 上会显示成方块
 
 ## 环境
 
 - Python 3，只用标准库
-- ffmpeg 要在系统里能被找到
+- ffmpeg 要么系统里能找到，要么让程序自己下
 
-找 ffmpeg 的顺序：`PATH` → 跟脚本同目录（便携用法）→ 同目录的 `bin/` → `~/ffmpeg/bin` → `C:\ffmpeg\bin`。都没有的话界面会红字提示，还有个「指定 ffmpeg...」按钮让你手动挑。
+找 ffmpeg 的顺序：`PATH` → 之前自动下载的位置（`%LOCALAPPDATA%\video_transcoder\bin`）→ 跟脚本同目录（便携用法）→ 同目录 `bin/` → `~/ffmpeg/bin` → `C:\ffmpeg\bin`。
+
+**都没有就自动下载 3.4.2**，不用你管。下完校验 SHA256、解压出 `ffmpeg.exe`、再真跑一次 `-version` 确认能用，然后才写进上面的目录。日志里能看到下载进度和结果。
+
+也可以点「手动指定...」自己挑一个已有的 `ffmpeg.exe`。
+
+### 关于自动下载的这个包
+
+FFmpeg 官方只发源码，Windows 二进制一直是第三方在出，以前大家用的 zeranoe 站 2020 年就关了，那些老镜像现在基本全是 404 或者域名都没了。所以这份 3.4.2 是托管在本仓库 release 里的：
+
+- 版本：ffmpeg 3.4.2 win64 static
+- **精简过**：原包 50MB，里面有 `ffmpeg.exe`、`ffplay.exe`、`ffprobe.exe` 和一堆 html 文档；程序只用得到 `ffmpeg.exe`，所以这里只留了它（外加 `LICENSE.txt`、`README.txt` 和一份来源说明），压完 16MB。`ffmpeg.exe` 本身没改过，45MB，SHA256 可对本仓库 release 里的 `SOURCE.txt`
+- SHA256：`845f1aab20c8283f8504a9d39a596b702e8b37b597b5e012a93b959d2c3bd86e`，程序下完先比对这个值，不对就拒绝解压
+- 下载地址：先试 GitHub release 直连，**20 秒内平均速度低于 60KB/s 就自动换 `gh-proxy.com` 镜像**（国内直连 GitHub 经常慢到不可用），国内实测镜像约 100KB/s，两分多钟下完
+- 许可：GPL v3 及以上（含 libx264 等），包内带 `LICENSE.txt`，对应源码在 https://ffmpeg.org/releases/ffmpeg-3.4.2.tar.xz
+
+如果下载失败（断网、被墙、公司网络拦了），界面会红字给出原因，你可以手动指定本地已有的 ffmpeg，功能一样。
 
 ## 用法
 

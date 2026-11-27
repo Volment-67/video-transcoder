@@ -19,11 +19,30 @@ import tempfile
 import threading
 import time
 import uuid
+import hashlib
+import urllib.request
+import zipfile
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 # ---------------------------------------------------------------- 常量
+
+# 找不到 ffmpeg 时自动下载的版本。zeranoe 早关站了，官方也不再发 Windows 二进制，
+# 所以这份包自己托管在仓库的 release 里，带哈希校验。
+FFMPEG_VERSION = "3.4.2"
+FFMPEG_ASSET = "ffmpeg-3.4.2-win64-static-min.zip"
+FFMPEG_SHA256 = "845f1aab20c8283f8504a9d39a596b702e8b37b597b5e012a93b959d2c3bd86e"
+# 下满这么多秒之后还慢于此速度，就换下一个源（直连 GitHub 在国内常常慢到不可用）
+SLOW_AFTER_SECONDS = 20
+SLOW_SPEED_BYTES = 60 * 1024
+FFMPEG_SOURCES = [
+    "https://github.com/Volment-67/video-transcoder/releases/download/"
+    "ffmpeg-3.4.2/" + FFMPEG_ASSET,
+    # 国内直连 GitHub 常常卡住，第二个走镜像
+    "https://gh-proxy.com/https://github.com/Volment-67/video-transcoder/"
+    "releases/download/ffmpeg-3.4.2/" + FFMPEG_ASSET,
+]
 
 VIDEO_EXTS = {
     ".mp4", ".mov", ".mkv", ".avi", ".flv", ".m4v",
@@ -58,28 +77,93 @@ def _console_handle():
 
 def _console_process_count():
     """当前控制台里挂了多少个进程。0 表示这个系统调用不可用。"""
+    return len(_console_pids())
+
+
+# 控制台里出现这些进程，说明那是用户自己的终端窗口，不能碰
+_SHELL_NAMES = {
+    "cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "sh.exe", "zsh.exe",
+    "wt.exe", "windowsterminal.exe", "mintty.exe", "conemu64.exe", "conhost.exe",
+}
+
+# 这些算"自己人"：py 启动器会先起自己再起 python，控制台里同时有两个
+_PYTHON_NAMES = {"python.exe", "pythonw.exe", "py.exe"}
+
+
+def _console_pids():
     if os.name != "nt":
-        return 0
+        return []
     try:
         import ctypes
         buf = (ctypes.c_ulong * 64)()
-        return int(ctypes.windll.kernel32.GetConsoleProcessList(buf, 64))
+        n = ctypes.windll.kernel32.GetConsoleProcessList(buf, 64)
+        return [int(p) for p in buf[:n]]
     except Exception:
-        return 0
+        return []
+
+
+def _process_image_name(pid):
+    if os.name != "nt" or not pid:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value)
+            return ""
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
+def _console_is_ours():
+    """
+    判断这个控制台是不是"为了启动我们才建的"。
+
+    .py 双击时系统走 py.exe 启动器，控制台里有 py.exe 和 python.exe 两个进程，
+    所以不能只数个数，得看进程名：出现 cmd/pwsh 这类终端就是用户自己的窗口，
+    一律不动；全是 py/python 才说明是我们自己的。
+    """
+    if os.name != "nt":
+        return False
+    names = []
+    for pid in _console_pids():
+        name = _process_image_name(pid)
+        if name:
+            names.append(name.lower())
+    if not names:
+        return False                      # 认不出来就别乱动
+    if any(n in _SHELL_NAMES for n in names):
+        return False                      # 用户自己的终端
+    return all(n in _PYTHON_NAMES for n in names)
 
 
 def hide_own_console():
     """
-    双击 .py 启动时，Windows 会给一个跟着我们一起起来黑窗口，把它藏掉。
+    双击 .py 启动时，Windows 会给一个跟着我们一起起来的黑窗口，把它藏掉。
 
-    但如果是从已经开着的命令行里敲 python 启动的，这个控制台里还有 cmd/pwsh，
-    那是用户自己的终端，藏了会把人家的窗口弄没，所以先数一下进程数：
-    只有 1 个（就是自己）才动手。
+    只有确认这个控制台是为我们建的才动手，否则会把用户的命令行窗口弄没。
     """
     hwnd = _console_handle()
     if not hwnd:
         return False
-    if _console_process_count() > 1:
+    if not _console_is_ours():
         return False
     try:
         import ctypes
@@ -91,6 +175,19 @@ def hide_own_console():
 
 # ---------------------------------------------------------------- ffmpeg
 
+def ffmpeg_home():
+    """自动下载的 ffmpeg 放这里：%LOCALAPPDATA%\\video_transcoder\\bin\\ffmpeg.exe"""
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:
+        base = os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "video_transcoder")
+
+
+def ffmpeg_auto_path():
+    exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    return os.path.join(ffmpeg_home(), "bin", exe_name)
+
+
 def find_ffmpeg():
     """找一个能用的 ffmpeg，找不到返回 None。"""
     exe = shutil.which("ffmpeg")
@@ -100,6 +197,7 @@ def find_ffmpeg():
     exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
     here = os.path.dirname(os.path.abspath(__file__))
     candidates = [
+        ffmpeg_auto_path(),                              # 之前自动下载下来的
         os.path.join(here, exe_name),                    # 和脚本放一起（便携用法）
         os.path.join(here, "bin", exe_name),
         os.path.join(os.path.expanduser("~"), "ffmpeg", "bin", exe_name),
@@ -111,6 +209,128 @@ def find_ffmpeg():
         if os.path.isfile(c):
             return c
     return None
+
+
+def _sha256_of(path, blocksize=1024 * 1024):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(blocksize)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def ffmpeg_works(exe):
+    """真的跑一下 -version，确认不是坏包。"""
+    try:
+        proc = subprocess.run([exe, "-version"], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=20,
+                              creationflags=CREATE_NO_WINDOW)
+        return b"ffmpeg version" in (proc.stdout or b"")
+    except Exception:
+        return False
+
+
+def download_ffmpeg(progress_cb=None, cancel_event=None):
+    """
+    下载 -> 校验 SHA256 -> 解压出 bin/ffmpeg.exe -> 试跑一次验证。
+
+    progress_cb(bytes_done, total_bytes)，total_bytes 未知时传 0。
+    成功返回 ffmpeg 路径，失败抛异常（异常信息是可以直接给用户看的）。
+
+    策略：几个源挨个试，每个源先快速探一下速度，太慢就立刻换，
+    不要在一个卡死的源上干等；如果全都太慢，最后再挑镜像死磕一次。
+    """
+    errors = []
+    for url in FFMPEG_SOURCES:
+        try:
+            return _install_from_url(url, progress_cb, cancel_event, True)
+        except _Cancelled:
+            raise RuntimeError("已取消")
+        except Exception as exc:
+            errors.append(str(exc))
+            continue
+
+    if any("太慢" in e for e in errors):
+        try:
+            return _install_from_url(FFMPEG_SOURCES[-1], progress_cb, cancel_event, False)
+        except _Cancelled:
+            raise RuntimeError("已取消")
+        except Exception as exc:
+            errors.append("镜像重试也失败：%s" % exc)
+
+    raise RuntimeError("自动下载失败：%s" % "；".join(errors[-2:]))
+
+
+class _Cancelled(RuntimeError):
+    pass
+
+
+class _SlowSource(RuntimeError):
+    def __init__(self, speed):
+        super().__init__("这个源太慢（%.0f KB/s）" % (speed / 1024.0))
+
+
+def _download_to(url, dest, progress_cb, cancel_event, allow_slow_abort):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        started = time.time()
+        with open(dest, "wb") as f:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _Cancelled("已取消")
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if progress_cb is not None:
+                    progress_cb(done, total)
+                if allow_slow_abort:
+                    elapsed = time.time() - started
+                    if (elapsed >= SLOW_AFTER_SECONDS
+                            and done / elapsed < SLOW_SPEED_BYTES):
+                        raise _SlowSource(done / elapsed)
+
+
+def _install_from_url(url, progress_cb, cancel_event, allow_slow_abort):
+    tmp_zip = os.path.join(tempfile.gettempdir(), "vt_ffmpeg_download.zip")
+    try:
+        _download_to(url, tmp_zip, progress_cb, cancel_event, allow_slow_abort)
+
+        actual = _sha256_of(tmp_zip)
+        if actual.lower() != FFMPEG_SHA256.lower():
+            raise RuntimeError("校验失败：下载到的文件 SHA256 不对（可能被中间人改过或没下完整）")
+
+        target = ffmpeg_auto_path()
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp_exe = target + ".part"
+        with zipfile.ZipFile(tmp_zip) as zf:
+            member = None
+            for name in zf.namelist():
+                if name.replace("\\", "/").lower().endswith("bin/ffmpeg.exe"):
+                    member = name
+                    break
+            if member is None:
+                raise RuntimeError("压缩包里没找到 bin/ffmpeg.exe")
+            with zf.open(member) as src, open(tmp_exe, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+        os.replace(tmp_exe, target)
+
+        if not ffmpeg_works(target):
+            raise RuntimeError("下载下来的 ffmpeg 跑不起来（系统不兼容或被拦截）")
+        return target
+    finally:
+        if os.path.exists(tmp_zip):
+            try:
+                os.remove(tmp_zip)
+            except Exception:
+                pass
+
 
 
 def _decode(raw):
@@ -314,10 +534,16 @@ class App:
         self.base_folder = ""
         self.running = False
         self.cancel_event = threading.Event()
+        self.downloading = False
+        self.dl_cancel = threading.Event()
         self.worker = None
 
         self._build_ui()
         self._refresh_ffmpeg_status()
+
+        # 没有 ffmpeg 就自己去下，第一次启动不用用户操心
+        if not self.ffmpeg:
+            self.root.after(500, self.start_download)
 
     def _center(self, width, height):
         """按屏幕大小摆正窗口，别让它在小屏幕上压到任务栏。"""
@@ -378,6 +604,13 @@ class App:
         self.ffmpeg_label = ttk.Label(opts, text="", foreground="#a00")
         self.ffmpeg_label.grid(row=3, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 6))
 
+        btns = ttk.Frame(opts)
+        btns.grid(row=3, column=3, sticky="e", padx=6, pady=(0, 6))
+        self.dl_btn = ttk.Button(btns, text="自动下载 ffmpeg", command=self.start_download)
+        self.dl_btn.pack(side=tk.LEFT)
+        self.pick_btn = ttk.Button(btns, text="手动指定...", command=self.pick_ffmpeg)
+        self.pick_btn.pack(side=tk.LEFT, padx=4)
+
         run = ttk.Frame(self.root)
         run.pack(side=tk.TOP, fill=tk.X, padx=6, pady=(2, 4))
 
@@ -403,15 +636,61 @@ class App:
 
     def _refresh_ffmpeg_status(self):
         if self.ffmpeg:
-            self.ffmpeg_label.config(
-                text="ffmpeg: %s" % self.ffmpeg, foreground="#2a7a2a")
+            self.ffmpeg_label.config(text="ffmpeg: %s" % self.ffmpeg,
+                                     foreground="#2a7a2a")
+            if hasattr(self, "dl_btn"):
+                self.dl_btn.config(state=tk.DISABLED)
         else:
             self.ffmpeg_label.config(
-                text="没找到 ffmpeg，请放进 PATH，或点右边按钮手动指定",
+                text="没找到 ffmpeg，会自动下载 %s（约 16MB）" % FFMPEG_VERSION,
                 foreground="#a00")
-            btn = ttk.Button(self.ffmpeg_label.master, text="指定 ffmpeg...",
-                             command=self.pick_ffmpeg)
-            btn.grid(row=3, column=3, sticky="e", padx=6, pady=(0, 6))
+
+    # ------------------------------------------------------------ 自动装 ffmpeg
+
+    def start_download(self):
+        if self.downloading or self.ffmpeg:
+            return
+        self.downloading = True
+        self.dl_cancel.clear()
+        self.dl_btn.config(state=tk.DISABLED)
+        self.progress.config(value=0)
+        self.status_label.config(text="正在下载 ffmpeg %s..." % FFMPEG_VERSION)
+        self._say("没找到 ffmpeg，开始自动下载 %s（约 16MB，下完会校验 SHA256）"
+                  % FFMPEG_VERSION)
+        threading.Thread(target=self._download_worker, daemon=True).start()
+
+    def _download_worker(self):
+        try:
+            exe = download_ffmpeg(progress_cb=self._on_dl_progress,
+                                  cancel_event=self.dl_cancel)
+            self._ui(self._on_dl_done, exe, "")
+        except Exception as exc:
+            self._ui(self._on_dl_done, "", str(exc))
+
+    def _on_dl_progress(self, done, total):
+        if total:
+            pct = done * 100.0 / total
+            text = ("下载 ffmpeg %s... %d%%（%.1f / %.1f MB）"
+                    % (FFMPEG_VERSION, pct, done / 1048576.0, total / 1048576.0))
+            self._ui(self._set_progress, pct)
+        else:
+            text = "下载 ffmpeg %s... %.1f MB" % (FFMPEG_VERSION, done / 1048576.0)
+        self._ui(lambda: self.status_label.config(text=text))
+
+    def _on_dl_done(self, exe, err):
+        self.downloading = False
+        self.progress.config(value=0)
+        if exe:
+            self.ffmpeg = exe
+            self._refresh_ffmpeg_status()
+            self.status_label.config(text="ffmpeg 已就绪")
+            self._say("ffmpeg 装好了: %s" % exe)
+        else:
+            self.ffmpeg_label.config(text="ffmpeg 下载失败：" + err, foreground="#a00")
+            self.status_label.config(text="ffmpeg 不可用，没法转码")
+            self._say("自动下载失败: %s" % err)
+            self._say("可以点「手动指定...」选一个已有的 ffmpeg.exe")
+            self.dl_btn.config(state=tk.NORMAL)
 
     def choose_folder(self):
         if self.running:
@@ -439,9 +718,6 @@ class App:
             filetypes=[("ffmpeg", "*.exe" if os.name == "nt" else "*")])
         if path and os.path.isfile(path):
             self.ffmpeg = path
-            for widget in self.ffmpeg_label.master.winfo_children():
-                if isinstance(widget, ttk.Button) and str(widget.cget("text")).startswith("指定"):
-                    widget.destroy()
             self._refresh_ffmpeg_status()
             self._say("已指定 ffmpeg: %s" % path)
 
@@ -468,13 +744,17 @@ class App:
     def start(self):
         if self.running:
             return
+        if self.downloading:
+            messagebox.showinfo("稍等", "ffmpeg 还在下载，装好会自动提示。")
+            return
         if not self.files:
             messagebox.showwarning("提示", "先选一个包含视频的文件夹")
             return
         if not self.ffmpeg:
             messagebox.showerror("缺少 ffmpeg",
-                                 "没找到 ffmpeg，转码不了。\n\n"
-                                 "把 ffmpeg.exe 放进 PATH，或者跟本脚本放在同一目录。")
+                                 "没找到 ffmpeg，还转不了。\n\n"
+                                 "点「自动下载 ffmpeg」让它自己装，"
+                                 "或者用「手动指定...」选一个已有的 ffmpeg.exe。")
             return
 
         height = self._read_height()
@@ -600,13 +880,57 @@ class App:
                                        "现在退出会中断当前文件（原文件不会被写坏）。确定退出？"):
                 return
             self.cancel_event.set()
+        if self.downloading:
+            self.dl_cancel.set()
         self.root.destroy()
 
 
+def relaunch_without_console():
+    """
+    双击 .py 时，Windows 会先用 python.exe 起一个黑窗口。
+
+    光 ShowWindow 隐藏有时会晚半拍（还是闪一下），更彻底的办法是拿 pythonw.exe
+    把自己重新拉起来再退出：pythonw 压根不建控制台，黑窗口连出现都不会出现。
+
+    只在"这个控制台是为我们建的"时才这么做——从命令行启动的话里面有 shell，
+    那是用户自己的终端，我们直接退出会把他的命令窗口弄没。
+    """
+    if os.name != "nt" or getattr(sys, "frozen", False):
+        return False
+    if os.environ.get("VT_NO_RELAUNCH"):
+        return False
+    if not _console_handle() or not _console_is_ours():
+        return False
+    if not sys.argv or not sys.argv[0]:
+        return False
+
+    exe = sys.executable or ""
+    if exe.lower().endswith("pythonw.exe"):
+        return False
+    pythonw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if not os.path.isfile(pythonw):
+        return False
+
+    env = dict(os.environ)
+    env["VT_NO_RELAUNCH"] = "1"
+    try:
+        subprocess.Popen([pythonw, os.path.abspath(sys.argv[0])] + sys.argv[1:],
+                         env=env, close_fds=True)
+        return True
+    except Exception:
+        return False
+
+
 def main():
+    # 先试"换 pythonw 重启"，不行再退回到直接隐藏窗口
+    if relaunch_without_console():
+        return
     hide_own_console()
+
     root = tk.Tk()
     App(root)
+    # 保险：个别系统上控制台窗口比进程晚一点才建出来，再补一次
+    root.after(300, hide_own_console)
     root.mainloop()
 
 
