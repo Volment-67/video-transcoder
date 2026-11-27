@@ -1,8 +1,8 @@
 # video-transcoder
+懒得动手写，让ds代劳
+专为win7用 tkinter 写的小工具，把一个文件夹（含所有子文件夹）里的视频批量重编码成统一的分辨率、码率、帧率。
 
-用 tkinter 写的小工具，把一个文件夹（含所有子文件夹）里的视频批量重编码成统一的分辨率、码率、帧率。
-
-只依赖系统里的 ffmpeg，不需要 pip 装任何东西。Windows 7 上跑过。
+只依赖系统里的 ffmpeg，不需要 pip 装任何东西。
 
 ## 这版改了什么
 
@@ -40,7 +40,7 @@
 FFmpeg 官方只发源码，Windows 二进制一直是第三方在出，以前大家用的 zeranoe 站 2020 年就关了，那些老镜像现在基本全是 404 或者域名都没了。所以这份 3.4.2 是托管在本仓库 release 里的：
 
 - 版本：ffmpeg 3.4.2 win64 static
-- **精简过**：原包 50MB，里面有 `ffmpeg.exe`、`ffplay.exe`、`ffprobe.exe` 和一堆 html 文档；程序只用得到 `ffmpeg.exe`，所以这里只留了它（外加 `LICENSE.txt`、`README.txt` 和一份来源说明），压完 16MB。`ffmpeg.exe` 本身没改过，45MB，SHA256 可对本仓库 release 里的 `SOURCE.txt`
+- **精简过**：原包  50MB，里面有 `ffmpeg.exe`、`ffplay.exe`、`ffprobe.exe` 和一堆 html 文档；程序只用得到 `ffmpeg.exe`，所以这里只留了它（外加 `LICENSE.txt`、`README.txt` 和一份来源说明），压完 16MB。`ffmpeg.exe` 本身没改过，45MB，SHA256 可对本仓库 release 里的 `SOURCE.txt`
 - SHA256：`845f1aab20c8283f8504a9d39a596b702e8b37b597b5e012a93b959d2c3bd86e`，程序下完先比对这个值，不对就拒绝解压
 - 下载地址：先试 GitHub release 直连，**20 秒内平均速度低于 60KB/s 就自动换 `gh-proxy.com` 镜像**（国内直连 GitHub 经常慢到不可用），国内实测镜像约 100KB/s，两分多钟下完
 - 许可：GPL v3 及以上（含 libx264 等），包内带 `LICENSE.txt`，对应源码在 https://ffmpeg.org/releases/ffmpeg-3.4.2.tar.xz
