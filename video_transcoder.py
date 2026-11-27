@@ -1,249 +1,614 @@
-import tkinter as tk
-from tkinter import filedialog, ttk, StringVar, Menu
-import threading
-import subprocess
+# -*- coding: utf-8 -*-
+"""
+批量视频转码工具
+
+把文件夹（含所有子文件夹）里的视频批量重编码成统一的分辨率 / 码率 / 帧率。
+只依赖系统里的 ffmpeg，不需要装任何第三方 Python 包。
+
+用法:
+    python video_transcoder.py
+"""
+
+import locale
 import os
-import uuid
+import re
 import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
 
-# ---------- 固定配置 ----------
-FIXED_FPS = 30
-CACHE_DIR = "video_cache"   # 仅用作临时文件目录
-# ---------------------------------
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-class BatchConverter:
+# ---------------------------------------------------------------- 常量
+
+VIDEO_EXTS = {
+    ".mp4", ".mov", ".mkv", ".avi", ".flv", ".m4v",
+    ".webm", ".wmv", ".ts", ".mpg", ".mpeg", ".3gp",
+}
+
+OUT_DIR_NAME = "转码输出"
+TMP_PREFIX = ".~tc_"
+
+# 调 ffmpeg 时不弹出黑色控制台窗口
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+HEIGHT_CHOICES = ["原始（不缩放）", "480P", "720P", "1080P", "1440P", "2160P"]
+BITRATE_CHOICES = ["自动（CRF 23）", "800k", "1500k", "2500k", "4000k", "6000k", "9000k"]
+FPS_CHOICES = ["原始", "24", "30", "60"]
+PRESET_CHOICES = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"]
+
+ENC = locale.getpreferredencoding(False) or "utf-8"
+
+
+# ---------------------------------------------------------------- 隐藏黑窗口
+
+def _console_handle():
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetConsoleWindow() or None
+    except Exception:
+        return None
+
+
+def _console_process_count():
+    """当前控制台里挂了多少个进程。0 表示这个系统调用不可用。"""
+    if os.name != "nt":
+        return 0
+    try:
+        import ctypes
+        buf = (ctypes.c_ulong * 64)()
+        return int(ctypes.windll.kernel32.GetConsoleProcessList(buf, 64))
+    except Exception:
+        return 0
+
+
+def hide_own_console():
+    """
+    双击 .py 启动时，Windows 会给一个跟着我们一起起来黑窗口，把它藏掉。
+
+    但如果是从已经开着的命令行里敲 python 启动的，这个控制台里还有 cmd/pwsh，
+    那是用户自己的终端，藏了会把人家的窗口弄没，所以先数一下进程数：
+    只有 1 个（就是自己）才动手。
+    """
+    hwnd = _console_handle()
+    if not hwnd:
+        return False
+    if _console_process_count() > 1:
+        return False
+    try:
+        import ctypes
+        ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- ffmpeg
+
+def find_ffmpeg():
+    """找一个能用的 ffmpeg，找不到返回 None。"""
+    exe = shutil.which("ffmpeg")
+    if exe and os.path.isfile(exe):
+        return exe
+
+    exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, exe_name),                    # 和脚本放一起（便携用法）
+        os.path.join(here, "bin", exe_name),
+        os.path.join(os.path.expanduser("~"), "ffmpeg", "bin", exe_name),
+        os.path.join("C:\\", "ffmpeg", "bin", exe_name),
+        os.path.join(os.environ.get("ProgramFiles", "C:\\Program Files"),
+                     "ffmpeg", "bin", exe_name),
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def _decode(raw):
+    if not raw:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode(ENC, errors="replace")
+    return raw
+
+
+def probe_duration(ffmpeg, path):
+    """用 ffmpeg -i 读时长（秒）。读不到返回 None。"""
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-i", path]
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=30, creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception:
+        return None
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", _decode(proc.stderr))
+    if not m:
+        return None
+    total = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    return total if total > 0 else None
+
+
+def build_scale_filter(height):
+    """
+    height 为 0 表示不缩放，但仍然把宽高纠正成偶数
+    （libx264 要求偶数边长，否则直接报错退出）。
+    """
+    if height:
+        return "scale=-2:%d" % height
+    return "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+
+
+def _double_bitrate(bitrate):
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*$", str(bitrate))
+    if not m:
+        return bitrate
+    return "%d%s" % (int(float(m.group(1)) * 2), m.group(2) or "")
+
+
+def build_cmd(ffmpeg, src, dst, height=0, bitrate=None,
+              fps=None, preset="medium", crf=23):
+    """拼 ffmpeg 命令。bitrate 为 None 时走 CRF 恒定质量。"""
+    cmd = [
+        ffmpeg, "-hide_banner", "-nostdin",
+        "-i", src,
+        # 只要第一条视频流 + 音轨（如果有）；字幕和数据流丢掉，mp4 也装不下
+        "-map", "0:v:0", "-map", "0:a?",
+        "-sn", "-dn",
+        "-vf", build_scale_filter(height),
+        "-c:v", "libx264",
+        "-preset", preset,
+        # 不转成 yuv420p，10bit / 444 的源在手机和大部分播放器上会花屏或黑屏
+        "-pix_fmt", "yuv420p",
+    ]
+
+    if bitrate:
+        cmd += [
+            "-b:v", bitrate,
+            # bufsize 给 2 倍，码率曲线比 1:1 平滑，画质不会一阵好一阵坏
+            "-maxrate", bitrate,
+            "-bufsize", _double_bitrate(bitrate),
+        ]
+    else:
+        cmd += ["-crf", str(crf)]
+
+    if fps:
+        cmd += ["-r", str(fps)]
+
+    cmd += [
+        "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+        # 清掉显示旋转标签：像素已经转正了，再留标签播放器会转两次
+        "-metadata:s:v:0", "rotate=0",
+        # moov 挪到文件头，边下边播不卡
+        "-movflags", "+faststart",
+        "-progress", "pipe:1", "-nostats",
+        "-y", dst,
+    ]
+    return cmd
+
+
+def _parse_hms(text):
+    """'00:01:23.450000' -> 83.45；解析不了返回 None。"""
+    m = re.match(r"^\s*(\d+):(\d+):(\d+(?:\.\d+)?)\s*$", text or "")
+    if not m:
+        return None
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+
+
+def _error_tail(err_text, lines=3):
+    rows = [ln.strip() for ln in err_text.splitlines() if ln.strip()]
+    if not rows:
+        return ""
+    return " | ".join(rows[-lines:])
+
+
+def transcode_file(ffmpeg, src, dst, height=0, bitrate=None, fps=None,
+                   preset="medium", progress_cb=None, cancel_event=None):
+    """
+    转一个文件。成功返回 (True, '')，失败返回 (False, 错误摘要)。
+
+    先写同目录的临时文件，成功后再 os.replace 覆盖目标，
+    中途失败或取消都不会把已有文件写坏。
+    """
+    tmp = os.path.join(os.path.dirname(dst), TMP_PREFIX + uuid.uuid4().hex + ".mp4")
+    duration = probe_duration(ffmpeg, src)
+    cmd = build_cmd(ffmpeg, src, tmp, height=height, bitrate=bitrate,
+                    fps=fps, preset=preset)
+
+    err_file = tempfile.TemporaryFile()
+    proc = None
+    ok = False
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=err_file,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        last_frac = -1.0
+        for raw in proc.stdout:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.kill()
+                break
+            line = _decode(raw).strip()
+            if not line or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            if key.strip() != "out_time":
+                continue
+            cur = _parse_hms(val)
+            if cur is None or not duration or progress_cb is None:
+                continue
+            frac = max(0.0, min(cur / duration, 1.0))
+            if frac - last_frac >= 0.01 or frac >= 1.0:
+                last_frac = frac
+                progress_cb(frac)
+
+        rc = proc.wait()
+
+        err_file.seek(0)
+        err_text = _decode(err_file.read()).strip()
+
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "已取消"
+        if rc != 0:
+            return False, _error_tail(err_text) or ("ffmpeg 退出码 %d" % rc)
+        if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+            return False, "ffmpeg 没有产出有效文件"
+
+        os.replace(tmp, dst)
+        ok = True
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        err_file.close()
+        if not ok and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def scan_videos(folder):
+    """递归扫视频文件，跳过输出目录和临时文件。"""
+    found = []
+    out_dir = os.path.normcase(os.path.join(folder, OUT_DIR_NAME))
+    for dirpath, dirnames, filenames in os.walk(folder):
+        # 不往输出目录里钻，否则第二次扫描会把自己转出来的东西再转一遍
+        dirnames[:] = [
+            d for d in dirnames
+            if os.path.normcase(os.path.join(dirpath, d)) != out_dir
+        ]
+        for name in filenames:
+            if name.startswith(TMP_PREFIX):
+                continue
+            if os.path.splitext(name)[1].lower() in VIDEO_EXTS:
+                found.append(os.path.join(dirpath, name))
+    found.sort()
+    return found
+
+
+# ---------------------------------------------------------------- 界面
+
+class App:
     def __init__(self, root):
         self.root = root
-        self.root.title("批量视频转码工具 (原地覆盖版)")
+        self.root.title("批量视频转码工具")
+        self._center(900, 340)
 
-        # 状态
-        self.video_files = []
+        self.ffmpeg = find_ffmpeg()
+        self.files = []
         self.base_folder = ""
-        self.is_converting = False
-        self.target_height = 1080
-        self.video_bitrate = "1200k"
-        self.encoding_preset = "fast"
+        self.running = False
+        self.cancel_event = threading.Event()
+        self.worker = None
 
-        os.makedirs(CACHE_DIR, exist_ok=True)
+        self._build_ui()
+        self._refresh_ffmpeg_status()
 
-        # ---- 标准顶层菜单栏 ----
-        menubar = Menu(root)
+    def _center(self, width, height):
+        """按屏幕大小摆正窗口，别让它在小屏幕上压到任务栏。"""
+        self.root.update_idletasks()
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        width = min(width, sw - 40)
+        height = min(height, sh - 120)
+        x = max(0, (sw - width) // 2)
+        y = max(0, (sh - height) // 2 - 20)
+        self.root.geometry("%dx%d+%d+%d" % (width, height, x, y))
+        self.root.minsize(760, 300)
 
-        file_menu = Menu(menubar, tearoff=0)
-        file_menu.add_command(label="打开文件夹...", command=self.open_folder)
-        file_menu.add_separator()
-        file_menu.add_command(label="退出", command=self.on_closing)
-        menubar.add_cascade(label="文件", menu=file_menu)
+    def _build_ui(self):
+        pad = {"padx": 6, "pady": 4}
 
-        options_menu = Menu(menubar, tearoff=0)
-        options_menu.add_command(label="清理临时文件", command=self.clear_cache)
-        menubar.add_cascade(label="选项", menu=options_menu)
+        top = ttk.Frame(self.root)
+        top.pack(side=tk.TOP, fill=tk.X, **pad)
 
-        self.root.config(menu=menubar)
+        ttk.Button(top, text="选择文件夹...", command=self.choose_folder).pack(side=tk.LEFT)
+        self.folder_label = ttk.Label(top, text="未选择文件夹", foreground="#666")
+        self.folder_label.pack(side=tk.LEFT, padx=8)
+        ttk.Button(top, text="打开输出目录",
+                   command=self.open_output_dir).pack(side=tk.RIGHT)
 
-        # ---- 控制参数区 ----
-        param_frame = tk.Frame(root)
-        param_frame.pack(side=tk.TOP, fill=tk.X, pady=5)
+        opts = ttk.LabelFrame(self.root, text="转码参数")
+        opts.pack(side=tk.TOP, fill=tk.X, padx=6, pady=4)
 
-        tk.Label(param_frame, text="文件列表:").pack(side=tk.LEFT, padx=2)
-        self.list_var = StringVar(value="暂无文件")
-        self.list_menu = ttk.Combobox(param_frame, textvariable=self.list_var, width=35, state="readonly")
-        self.list_menu.pack(side=tk.LEFT, padx=2)
+        ttk.Label(opts, text="分辨率").grid(row=0, column=0, padx=(8, 2), pady=6, sticky="e")
+        self.res_var = tk.StringVar(value=HEIGHT_CHOICES[0])
+        ttk.Combobox(opts, textvariable=self.res_var, values=HEIGHT_CHOICES,
+                     width=14, state="readonly").grid(row=0, column=1, pady=6)
 
-        # 打开文件夹按钮
-        tk.Button(param_frame, text="📂 选择文件夹", command=self.open_folder).pack(side=tk.LEFT, padx=5)
+        ttk.Label(opts, text="视频码率").grid(row=0, column=2, padx=(14, 2), sticky="e")
+        self.bitrate_var = tk.StringVar(value=BITRATE_CHOICES[0])
+        ttk.Combobox(opts, textvariable=self.bitrate_var, values=BITRATE_CHOICES,
+                     width=14, state="readonly").grid(row=0, column=3, pady=6)
 
-        # 转码参数
-        tk.Label(param_frame, text="高度:").pack(side=tk.LEFT, padx=2)
-        self.res_var = StringVar(value="1080P")
-        res_menu = ttk.Combobox(param_frame, textvariable=self.res_var,
-                                values=["自适应", "480P", "720P", "1080P", "1920P"],
-                                width=6, state="readonly")
-        res_menu.pack(side=tk.LEFT, padx=2)
+        ttk.Label(opts, text="帧率").grid(row=1, column=0, padx=(8, 2), pady=6, sticky="e")
+        self.fps_var = tk.StringVar(value="原始")
+        ttk.Combobox(opts, textvariable=self.fps_var, values=FPS_CHOICES,
+                     width=14, state="readonly").grid(row=1, column=1, pady=6)
 
-        tk.Label(param_frame, text="码率:").pack(side=tk.LEFT, padx=2)
-        self.bitrate_var = StringVar(value="1200k")
-        bitrate_menu = ttk.Combobox(param_frame, textvariable=self.bitrate_var,
-                                    values=["200k", "500k", "800k", "1200k", "2000k", "4800k"],
-                                    width=7, state="readonly")
-        bitrate_menu.pack(side=tk.LEFT, padx=2)
+        ttk.Label(opts, text="编码预设").grid(row=1, column=2, padx=(14, 2), sticky="e")
+        self.preset_var = tk.StringVar(value="veryfast")
+        ttk.Combobox(opts, textvariable=self.preset_var, values=PRESET_CHOICES,
+                     width=14, state="readonly").grid(row=1, column=3, pady=6)
 
-        tk.Label(param_frame, text="预设:").pack(side=tk.LEFT, padx=2)
-        self.preset_var = StringVar(value="fast")
-        preset_menu = ttk.Combobox(param_frame, textvariable=self.preset_var,
-                                   values=["ultrafast", "superfast", "fast", "medium", "slow"],
-                                   width=7, state="readonly")
-        preset_menu.pack(side=tk.LEFT, padx=2)
+        ttk.Label(opts, text="输出位置").grid(row=2, column=0, padx=(8, 2), pady=6, sticky="e")
+        self.mode_var = tk.StringVar(value="subdir")
+        mode = ttk.Frame(opts)
+        mode.grid(row=2, column=1, columnspan=3, sticky="w")
+        ttk.Radiobutton(mode, text="另存到「%s」文件夹（安全）" % OUT_DIR_NAME,
+                        variable=self.mode_var, value="subdir").pack(side=tk.LEFT)
+        ttk.Radiobutton(mode, text="原地覆盖原文件（不可恢复）",
+                        variable=self.mode_var, value="inplace").pack(side=tk.LEFT, padx=12)
 
-        # 批量转码按钮
-        self.convert_btn = tk.Button(param_frame, text="⚡ 开始批量转码", command=self.start_batch_transcode, bg="#e1f5fe")
-        self.convert_btn.pack(side=tk.LEFT, padx=10)
+        self.ffmpeg_label = ttk.Label(opts, text="", foreground="#a00")
+        self.ffmpeg_label.grid(row=3, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 6))
 
-        # 底部进度条和状态
-        self.progress_bar = ttk.Progressbar(root, orient="horizontal", length=400, mode="determinate")
-        self.progress_bar.pack(side=tk.BOTTOM, pady=5, fill=tk.X, padx=10)
+        run = ttk.Frame(self.root)
+        run.pack(side=tk.TOP, fill=tk.X, padx=6, pady=(2, 4))
 
-        self.info_label = tk.Label(root, text="请选择包含 .mp4 文件的文件夹（含子文件夹）", font=("Arial", 9))
-        self.info_label.pack(side=tk.BOTTOM, pady=5)
+        self.start_btn = ttk.Button(run, text="开始转码", command=self.start)
+        self.start_btn.pack(side=tk.LEFT)
+        self.cancel_btn = ttk.Button(run, text="取消", command=self.cancel, state=tk.DISABLED)
+        self.cancel_btn.pack(side=tk.LEFT, padx=6)
 
-    # ---------------- 选择文件夹（递归扫描） ----------------
-    def open_folder(self):
-        folder_path = filedialog.askdirectory(title="选择包含视频的文件夹")
-        if not folder_path:
-            return
+        self.status_label = ttk.Label(run, text="等待选择文件夹")
+        self.status_label.pack(side=tk.LEFT, padx=10)
 
-        self.base_folder = folder_path
+        self.progress = ttk.Progressbar(self.root, orient="horizontal",
+                                        mode="determinate", maximum=100, value=0)
+        self.progress.pack(side=tk.TOP, fill=tk.X, padx=10, pady=(0, 6))
 
-        # 递归抓取所有子文件夹里的 .mp4（不区分大小写）
-        found = []
-        for dirpath, dirnames, filenames in os.walk(folder_path):
-            for fn in filenames:
-                if fn.lower().endswith(".mp4"):
-                    found.append(os.path.join(dirpath, fn))
-        found.sort()
+        # 日志只留两行，失败详情靠滚轮翻，别让它把窗口撑高
+        log_frame = ttk.LabelFrame(self.root, text="日志")
+        log_frame.pack(side=tk.TOP, fill=tk.X, padx=6, pady=(0, 6))
+        self.log = scrolledtext.ScrolledText(log_frame, height=2, state=tk.DISABLED)
+        self.log.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4, pady=4)
 
-        self.video_files = found
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        if not found:
-            self.list_menu['values'] = []
-            self.list_var.set("")
-            self.info_label.config(text="❌ 该文件夹及其子文件夹中没有找到 .mp4 文件")
-            return
-
-        # 下拉框里显示相对路径，方便看清是哪个子文件夹的文件
-        display = [os.path.relpath(p, folder_path) for p in found]
-        self.list_var.set("")
-        self.list_menu['values'] = display
-        self.list_menu.current(0)
-
-        self.info_label.config(
-            text=f"已找到 {len(found)} 个视频（含所有子文件夹）。"
-                 f"⚠️ 转码完成后将【直接覆盖原文件】，请点击「开始批量转码」"
-        )
-
-    # ---------------- 清理临时文件 ----------------
-    def clear_cache(self):
-        count = 0
-        if os.path.exists(CACHE_DIR):
-            for f in os.listdir(CACHE_DIR):
-                if f.lower().endswith(".mp4"):
-                    try:
-                        os.remove(os.path.join(CACHE_DIR, f))
-                        count += 1
-                    except Exception:
-                        pass
-        self.info_label.config(text=f"已清理 {count} 个临时文件")
-
-    # ---------------- 开始批量转码 ----------------
-    def start_batch_transcode(self):
-        if not self.video_files:
-            self.info_label.config(text="⚠️ 请先选择文件夹")
-            return
-
-        if self.is_converting:
-            self.info_label.config(text="⏳ 已有转码任务正在进行...")
-            return
-
-        # 读取参数
-        res_str = self.res_var.get()
-        if res_str == "自适应":
-            self.target_height = 0
+    def _refresh_ffmpeg_status(self):
+        if self.ffmpeg:
+            self.ffmpeg_label.config(
+                text="ffmpeg: %s" % self.ffmpeg, foreground="#2a7a2a")
         else:
-            self.target_height = int(res_str.replace("P", ""))
+            self.ffmpeg_label.config(
+                text="没找到 ffmpeg，请放进 PATH，或点右边按钮手动指定",
+                foreground="#a00")
+            btn = ttk.Button(self.ffmpeg_label.master, text="指定 ffmpeg...",
+                             command=self.pick_ffmpeg)
+            btn.grid(row=3, column=3, sticky="e", padx=6, pady=(0, 6))
 
-        self.video_bitrate = self.bitrate_var.get()
-        self.encoding_preset = self.preset_var.get()
+    def choose_folder(self):
+        if self.running:
+            return
+        folder = filedialog.askdirectory(title="选择包含视频的文件夹")
+        if not folder:
+            return
+        self.base_folder = folder
+        self.files = scan_videos(folder)
+        self.folder_label.config(text=folder)
 
-        self.is_converting = True
-        self.convert_btn.config(state=tk.DISABLED)
-        self.progress_bar.config(maximum=len(self.video_files), value=0)
+        if not self.files:
+            self.status_label.config(text="这个文件夹里没找到可转的视频")
+            self._say("扫描 %s：没有找到视频" % folder)
+            return
 
-        # 开启后台线程防止界面卡死
-        threading.Thread(target=self._process_batch, daemon=True).start()
+        self.status_label.config(text="共 %d 个视频，可以开始" % len(self.files))
+        self._say("找到 %d 个视频（含子文件夹）" % len(self.files))
+        for f in self.files:
+            self._say("  " + os.path.relpath(f, folder))
 
-    # ---------------- 后台批处理 ----------------
-    def _process_batch(self):
-        total = len(self.video_files)
-        success = 0
+    def pick_ffmpeg(self):
+        path = filedialog.askopenfilename(
+            title="选择 ffmpeg 可执行文件",
+            filetypes=[("ffmpeg", "*.exe" if os.name == "nt" else "*")])
+        if path and os.path.isfile(path):
+            self.ffmpeg = path
+            for widget in self.ffmpeg_label.master.winfo_children():
+                if isinstance(widget, ttk.Button) and str(widget.cget("text")).startswith("指定"):
+                    widget.destroy()
+            self._refresh_ffmpeg_status()
+            self._say("已指定 ffmpeg: %s" % path)
+
+    def open_output_dir(self):
+        if not self.base_folder:
+            return
+        target = os.path.join(self.base_folder, OUT_DIR_NAME)
+        if not os.path.isdir(target):
+            target = self.base_folder
+        try:
+            os.startfile(target)  # Windows 打开资源管理器
+        except Exception:
+            pass
+
+    def _say(self, text):
+        self.log.config(state=tk.NORMAL)
+        self.log.insert(tk.END, text + "\n")
+        self.log.see(tk.END)
+        self.log.config(state=tk.DISABLED)
+
+    def _ui(self, fn, *args):
+        self.root.after(0, lambda: fn(*args))
+
+    def start(self):
+        if self.running:
+            return
+        if not self.files:
+            messagebox.showwarning("提示", "先选一个包含视频的文件夹")
+            return
+        if not self.ffmpeg:
+            messagebox.showerror("缺少 ffmpeg",
+                                 "没找到 ffmpeg，转码不了。\n\n"
+                                 "把 ffmpeg.exe 放进 PATH，或者跟本脚本放在同一目录。")
+            return
+
+        height = self._read_height()
+        bitrate = None if self.bitrate_var.get().startswith("自动") else self.bitrate_var.get()
+        fps = None if self.fps_var.get() == "原始" else self.fps_var.get()
+        preset = self.preset_var.get()
+        mode = self.mode_var.get()
+
+        if mode == "inplace":
+            if not messagebox.askyesno(
+                    "确认覆盖",
+                    "原地覆盖会直接替换原文件，转坏了找不回来。\n\n"
+                    "确定要这样干吗？（建议先用「另存」试一遍）"):
+                return
+
+        self.running = True
+        self.cancel_event.clear()
+        self.start_btn.config(state=tk.DISABLED)
+        self.cancel_btn.config(state=tk.NORMAL)
+        self.progress.config(value=0)
+        self._say("-" * 40)
+        self._say("开始转码：%d 个文件" % len(self.files))
+
+        self.worker = threading.Thread(
+            target=self._run_batch,
+            args=(height, bitrate, fps, preset, mode),
+            daemon=True)
+        self.worker.start()
+
+    def _read_height(self):
+        text = self.res_var.get()
+        if "原始" in text:
+            return 0
+        m = re.search(r"(\d+)P", text)
+        return int(m.group(1)) if m else 0
+
+    def _dest_for(self, src, mode):
+        stem = os.path.splitext(os.path.basename(src))[0]
+        if mode == "inplace":
+            return os.path.join(os.path.dirname(src), stem + ".mp4")
+        rel_dir = os.path.relpath(os.path.dirname(src), self.base_folder)
+        if rel_dir == ".":
+            rel_dir = ""
+        return os.path.join(self.base_folder, OUT_DIR_NAME, rel_dir, stem + ".mp4")
+
+    def _run_batch(self, height, bitrate, fps, preset, mode):
+        total = len(self.files)
+        done = 0
         failed = []
+        started = time.time()
 
-        # 缩放滤镜
-        if self.target_height == 0:
-            scale_filter = "scale=-2:1080"
-        else:
-            scale_filter = f"scale=-2:{self.target_height}"
+        for idx, src in enumerate(self.files):
+            if self.cancel_event.is_set():
+                break
 
-        for idx, file_path in enumerate(self.video_files):
-            name = os.path.basename(file_path)
-
-            # 更新 UI 状态
-            self.root.after(0, lambda i=idx, t=total, n=name: self.info_label.config(
-                text=f"⏳ 正在转码 ({i+1}/{t}): {n}"
-            ))
-
-            # 先输出到临时文件，成功后再覆盖原文件（失败不破坏原文件）
-            tmp_path = os.path.join(CACHE_DIR, f"tmp_{uuid.uuid4().hex}.mp4")
-
-            cmd = [
-                "ffmpeg", "-i", file_path,
-                "-vf", scale_filter,
-                "-r", str(FIXED_FPS),
-                "-b:v", self.video_bitrate,
-                "-maxrate", self.video_bitrate,
-                "-bufsize", self.video_bitrate,
-                "-c:v", "libx264",
-                "-preset", self.encoding_preset,
-                "-c:a", "aac", "-b:a", "128k",   # 强制带上音频
-                "-metadata:s:v", "rotate=0",      # 去除旋转标签，正确播放竖屏
-                "-y", tmp_path
-            ]
+            name = os.path.relpath(src, self.base_folder)
+            dst = self._dest_for(src, mode)
 
             try:
-                subprocess.run(cmd, check=True, capture_output=True, text=True)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+            except Exception as exc:
+                failed.append((src, "建输出目录失败: %s" % exc))
+                self._ui(self._say, "[失败] %s :: 建输出目录失败" % name)
+                continue
 
-                # 用转码结果覆盖原文件（文件名、路径都不变）
-                shutil.move(tmp_path, file_path)
-                success += 1
+            self._ui(self._set_status, "正在转码 %d/%d · %s" % (idx + 1, total, name))
 
-            except subprocess.CalledProcessError as e:
-                err = (e.stderr or "").strip().splitlines()
-                print(f"❌ 转码失败 {file_path}: {err[-1] if err else e}")
-                failed.append(file_path)
-            except Exception as e:
-                print(f"❌ 处理失败 {file_path}: {e}")
-                failed.append(file_path)
-            finally:
-                # 清理可能残留的临时文件
-                if os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except Exception:
-                        pass
+            def on_progress(frac, i=idx):
+                self._ui(self._set_progress, (i + frac) / total * 100.0)
 
-            # 更新进度条
-            self.root.after(0, lambda i=idx + 1: self.progress_bar.config(value=i))
+            ok, msg = transcode_file(
+                self.ffmpeg, src, dst,
+                height=height, bitrate=bitrate, fps=fps, preset=preset,
+                progress_cb=on_progress, cancel_event=self.cancel_event)
 
-        # 转码完成
-        self.root.after(0, lambda: self._batch_done(success, failed))
+            if ok:
+                done += 1
+                self._ui(self._say, "[完成] %s" % name)
+            else:
+                failed.append((src, msg))
+                self._ui(self._say, "[失败] %s :: %s" % (name, msg))
+                if msg == "已取消":
+                    break
 
-    def _batch_done(self, success, failed):
-        self.is_converting = False
-        self.convert_btn.config(state=tk.NORMAL)
+            self._ui(self._set_progress, (idx + 1) / total * 100.0)
 
+        self._ui(self._finish, done, failed, time.time() - started)
+
+    def _set_status(self, text):
+        self.status_label.config(text=text)
+
+    def _set_progress(self, value):
+        self.progress.config(value=value)
+
+    def _finish(self, done, failed, elapsed):
+        self.running = False
+        self.start_btn.config(state=tk.NORMAL)
+        self.cancel_btn.config(state=tk.DISABLED)
+
+        mins, secs = divmod(int(elapsed), 60)
+        head = "全部完成：成功 %d 个" % done
         if failed:
-            self.info_label.config(
-                text=f"⚠️ 完成：成功 {success} 个，失败 {len(failed)} 个（已覆盖原文件）"
-            )
-        else:
-            self.info_label.config(
-                text=f"✅ 全部 {success} 个视频转码完成，已按原文件名覆盖原视频！"
-            )
+            head += "，失败 %d 个" % len(failed)
+        head += "，用时 %d 分 %d 秒" % (mins, secs)
 
-    def on_closing(self):
+        self.status_label.config(text=head)
+        self._say(head)
+        if failed:
+            self._say("失败清单：")
+            for src, msg in failed:
+                self._say("  %s :: %s" % (os.path.basename(src), msg))
+
+    def cancel(self):
+        if not self.running:
+            return
+        self.cancel_event.set()
+        self.status_label.config(text="正在取消...")
+        self._say("已请求取消，等当前文件停下")
+
+    def on_close(self):
+        if self.running:
+            if not messagebox.askyesno("还在转码",
+                                       "现在退出会中断当前文件（原文件不会被写坏）。确定退出？"):
+                return
+            self.cancel_event.set()
         self.root.destroy()
 
 
-if __name__ == "__main__":
+def main():
+    hide_own_console()
     root = tk.Tk()
-    app = BatchConverter(root)
+    App(root)
     root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
